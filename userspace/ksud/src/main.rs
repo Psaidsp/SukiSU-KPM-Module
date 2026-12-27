@@ -1,5 +1,12 @@
 #![deny(clippy::all, clippy::pedantic)]
 #![warn(clippy::nursery)]
+
+// MuraByte's bootstrap shell script uses `grep -aq 'late-load'` and `grep -aq 'uapi'`
+// to find a valid libksud among installed APK native libs. LTO strips unused literals,
+// so we force both markers into the binary with #[used].
+#[used]
+#[unsafe(no_mangle)]
+static KSUD_BOOTSTRAP_MARKERS: &[u8; 15] = b"uapi\0late-load\0";
 #![allow(
     clippy::module_name_repetitions,
     clippy::cast_possible_truncation,
