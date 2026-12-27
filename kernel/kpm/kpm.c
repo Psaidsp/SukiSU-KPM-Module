@@ -64,7 +64,7 @@ noinline void sukisu_kpm_load_module_path(const char *path,
     if (result)
         *result = (int)kpm_load_module_path(path, args, ptr);
 }
-EXPORT_SYMBOL(sukisu_kpm_load_module_path);
+// EXPORT_SYMBOL(sukisu_kpm_load_module_path);
 
 noinline void sukisu_kpm_unload_module(const char *name, void *ptr,
                                        int *result)
@@ -72,14 +72,14 @@ noinline void sukisu_kpm_unload_module(const char *name, void *ptr,
     if (result)
         *result = (int)kpm_unload_module(name, ptr);
 }
-EXPORT_SYMBOL(sukisu_kpm_unload_module);
+// EXPORT_SYMBOL(sukisu_kpm_unload_module);
 
 noinline void sukisu_kpm_num(int *result)
 {
     if (result)
         *result = kpm_get_module_nums();
 }
-EXPORT_SYMBOL(sukisu_kpm_num);
+// EXPORT_SYMBOL(sukisu_kpm_num);
 
 noinline void sukisu_kpm_info(const char *name, char *buf,
                               int bufferSize, int *size)
@@ -87,7 +87,7 @@ noinline void sukisu_kpm_info(const char *name, char *buf,
     if (size)
         *size = kpm_get_module_info(name, buf, bufferSize);
 }
-EXPORT_SYMBOL(sukisu_kpm_info);
+// EXPORT_SYMBOL(sukisu_kpm_info);
 
 noinline void sukisu_kpm_list(void *out, int bufferSize,
                               int *result)
@@ -95,7 +95,7 @@ noinline void sukisu_kpm_list(void *out, int bufferSize,
     if (result)
         *result = kpm_list_modules(out, bufferSize);
 }
-EXPORT_SYMBOL(sukisu_kpm_list);
+// EXPORT_SYMBOL(sukisu_kpm_list);
 
 noinline void sukisu_kpm_control(const char *name, const char *args,
                                  long arg_len, int *result)
@@ -108,7 +108,7 @@ noinline void sukisu_kpm_control(const char *name, const char *args,
     }
     *result = (int)kpm_module_control0(name, args, NULL, 0);
 }
-EXPORT_SYMBOL(sukisu_kpm_control);
+// EXPORT_SYMBOL(sukisu_kpm_control);
 
 noinline void sukisu_kpm_version(char *buf, int bufferSize)
 {
@@ -116,7 +116,7 @@ noinline void sukisu_kpm_version(char *buf, int bufferSize)
         return;
     snprintf(buf, bufferSize - 1, "5.0.0 (KernelPatch-port 2026-09-27)");
 }
-EXPORT_SYMBOL(sukisu_kpm_version);
+// EXPORT_SYMBOL(sukisu_kpm_version);
 
 noinline int sukisu_handle_kpm(unsigned long control_code, unsigned long arg1,
                                unsigned long arg2, unsigned long result_code)
@@ -266,7 +266,7 @@ invalid_arg:
     res = -EFAULT;
     goto exit;
 }
-EXPORT_SYMBOL(sukisu_handle_kpm);
+// EXPORT_SYMBOL(sukisu_handle_kpm);
 
 int sukisu_is_kpm_control_code(unsigned long control_code)
 {

@@ -120,4 +120,4 @@ unsigned long sukisu_compact_find_symbol(const char *name)
 
     return 0;
 }
-EXPORT_SYMBOL(sukisu_compact_find_symbol);
+// EXPORT_SYMBOL(sukisu_compact_find_symbol);
