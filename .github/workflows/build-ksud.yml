@@ -50,6 +50,12 @@ jobs:
           ls -la userspace/ksud/bin/aarch64/
           sha256sum userspace/ksud/bin/aarch64/android14-6.1_kernelsu.ko
 
+      - name: Create uapi symlink expected by ksud build.rs
+        run: |
+          set -eux
+          [ -d uapi ] || ln -s uapi_main uapi
+          ls uapi/
+
       - name: Build ksud (cross-compile)
         env:
           ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
