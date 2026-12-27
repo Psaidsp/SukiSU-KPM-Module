@@ -12,9 +12,9 @@ jobs:
       fail-fast: false
       matrix:
         kmi:
-          - android13-5.15
+          - android14-6.1
     container:
-      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260828
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20261202
       options: --privileged
 
     steps:
@@ -46,7 +46,7 @@ jobs:
         done
         gcc -O2 -I"$SRC/scripts/mod" -I"$SRC/scripts/include" -I"$KDIR/scripts/mod" -o "$KDIR/scripts/mod/modpost" "$MODPOST" "$MODS/sumversion.c" $SRCS /tmp/file2alias.o || true
 
-        CONFIG_KSU=m CONFIG_KPM=y KBUILD_MODPOST_WARN=1 CC=clang make LOCALVERSION="-android13-8-00019-gf4321180a397-ab15212794"
+        CONFIG_KSU=m CONFIG_KPM=y KBUILD_MODPOST_WARN=1 CC=clang make LOCALVERSION="-android14-11-g9dd05ae3a1de-ab16261587"
 
         mkdir -p ../out
         cp *.ko ../out/kpm_ksu1.ko
