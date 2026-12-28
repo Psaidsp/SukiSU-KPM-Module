@@ -230,12 +230,22 @@ static void *kpm_get_current_task(void)
  * Resolve __get_task_comm via kallsyms at first call — avoids touching
  * task_struct->comm directly (which would require matching struct
  * offsets between our build-time kernel headers and the runtime
- * kernel; they diverge even within the same KMI patch-level stream). */
-static char *(*kpm_p_get_task_comm)(char *buf, int len, void *tsk) = NULL;
+ * kernel; they diverge even within the same KMI patch-level stream).
+ *
+ * The kernel function signature is:
+ *   char *__get_task_comm(char *buf, size_t buf_size, struct task_struct *tsk);
+ * On arm64 size_t is 64-bit and lives in x1. If we pass an int 16, the
+ * compiler puts 16 into w1 but the upper 32 bits of x1 are undefined,
+ * and __get_task_comm sees a huge buf_size, strncpys past our 16-byte
+ * caller buffer, smashes the stack and panics. Hard-cap to the real
+ * TASK_COMM_LEN (16) and pass it through as size_t explicitly. */
+#define KPM_TASK_COMM_LEN 16
+static char *(*kpm_p_get_task_comm)(char *buf, unsigned long len, void *tsk) = NULL;
 
 static void kpm_get_current_comm(char *out, int out_len)
 {
     unsigned long sp_el0;
+    unsigned long copy_len;
     if (!out || out_len <= 0) return;
     if (!kpm_p_get_task_comm) {
         kpm_p_get_task_comm = (void *)kallsyms_lookup_name("__get_task_comm");
@@ -244,16 +254,23 @@ static void kpm_get_current_comm(char *out, int out_len)
             return;
         }
     }
+    copy_len = (unsigned long)out_len;
+    if (copy_len > KPM_TASK_COMM_LEN) copy_len = KPM_TASK_COMM_LEN;
     asm("mrs %0, sp_el0" : "=r"(sp_el0));
-    kpm_p_get_task_comm(out, out_len, (void *)sp_el0);
+    kpm_p_get_task_comm(out, copy_len, (void *)sp_el0);
+    out[KPM_TASK_COMM_LEN - 1] = 0;
 }
 
-/* strncpy_from_user via kallsyms too — strncpy_from_user is exported
- * from the kernel so we could call it directly, but keep uniform. */
+/* strncpy_from_user via kallsyms. Kernel signature:
+ *   long strncpy_from_user(char *dst, const char __user *src, long count);
+ * `long` is 64-bit on arm64 so no size-extension foot-gun here, but we
+ * still cap defensively to avoid unbounded copies on wrong input. */
 static long (*kpm_p_strncpy_from_user)(char *, const void __user *, long) = NULL;
 
 static long kpm_strncpy_from_user_safe(char *dst, const void __user *src, long max)
 {
+    if (!dst || !src || max <= 0) return -1;
+    if (max > 4096) max = 4096;    /* safety cap */
     if (!kpm_p_strncpy_from_user) {
         kpm_p_strncpy_from_user = (void *)kallsyms_lookup_name("strncpy_from_user");
         if (!kpm_p_strncpy_from_user) return -1;
