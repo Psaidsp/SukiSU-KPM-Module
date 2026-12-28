@@ -207,31 +207,58 @@ static void kpm_kprobe_remove(void *handle)
 }
 
 /* Pull pt_regs register access into a helper so KPMs don't depend on the
- * pt_regs layout. On arm64 the first N syscall args live in regs->regs[0..N]. */
+ * pt_regs layout. On arm64 struct pt_regs starts with an inline union
+ * whose first member is u64 regs[31]; that's offset 0 by ABI, so
+ * casting to u64* and indexing by N gets the Nth register no matter
+ * what the surrounding struct looks like. */
 static unsigned long kpm_pt_regs_arg(void *regs, int n)
 {
-    struct pt_regs *r = regs;
-    if (n < 0 || n > 7) return 0;
-    return r->regs[n];
+    unsigned long *r = regs;
+    if (!r || n < 0 || n > 7) return 0;
+    return r[n];
 }
 
-/* current task helper — avoids each KPM reading sp_el0 in inline asm. */
+/* current task helper — reads sp_el0 directly; no struct access. */
 static void *kpm_get_current_task(void)
 {
-    return (void *)current;
+    unsigned long sp_el0;
+    asm("mrs %0, sp_el0" : "=r"(sp_el0));
+    return (void *)sp_el0;
 }
 
-/* Fetch current task's comm (16-byte TASK_COMM_LEN string). */
+/* Fetch current task's comm (16-byte TASK_COMM_LEN string).
+ * Resolve __get_task_comm via kallsyms at first call — avoids touching
+ * task_struct->comm directly (which would require matching struct
+ * offsets between our build-time kernel headers and the runtime
+ * kernel; they diverge even within the same KMI patch-level stream). */
+static char *(*kpm_p_get_task_comm)(char *buf, int len, void *tsk) = NULL;
+
 static void kpm_get_current_comm(char *out, int out_len)
 {
+    unsigned long sp_el0;
     if (!out || out_len <= 0) return;
-    strncpy(out, current->comm, out_len);
-    if (out_len > 0) out[out_len - 1] = 0;
+    if (!kpm_p_get_task_comm) {
+        kpm_p_get_task_comm = (void *)kallsyms_lookup_name("__get_task_comm");
+        if (!kpm_p_get_task_comm) {
+            out[0] = 0;
+            return;
+        }
+    }
+    asm("mrs %0, sp_el0" : "=r"(sp_el0));
+    kpm_p_get_task_comm(out, out_len, (void *)sp_el0);
 }
+
+/* strncpy_from_user via kallsyms too — strncpy_from_user is exported
+ * from the kernel so we could call it directly, but keep uniform. */
+static long (*kpm_p_strncpy_from_user)(char *, const void __user *, long) = NULL;
 
 static long kpm_strncpy_from_user_safe(char *dst, const void __user *src, long max)
 {
-    return strncpy_from_user(dst, src, max);
+    if (!kpm_p_strncpy_from_user) {
+        kpm_p_strncpy_from_user = (void *)kallsyms_lookup_name("strncpy_from_user");
+        if (!kpm_p_strncpy_from_user) return -1;
+    }
+    return kpm_p_strncpy_from_user(dst, src, max);
 }
 
 struct CompactAddressSymbol {
