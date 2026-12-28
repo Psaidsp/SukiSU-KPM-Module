@@ -21,6 +21,13 @@ jobs:
     - name: Checkout source code
       uses: actions/checkout@v6
 
+    - name: First inspect ddk-min's bundled clang version
+      run: |
+        set -eux
+        which clang || true
+        clang --version | head -3 || true
+        ls /opt/ddk 2>/dev/null || true
+
     - name: Fetch AOSP clang r487747c (matches Pixel 6a kernel's toolchain)
       run: |
         set -eux
@@ -31,23 +38,25 @@ jobs:
         # with a different clang gives mismatched hashes, and kernel's
         # indirect-call CFI check kills us at the kprobe dispatcher.
         # Use the identical AOSP prebuilt clang so hashes match.
+        apt-get update && apt-get install -y git-core ca-certificates xz-utils
         mkdir -p /opt/aosp
         cd /opt/aosp
-        apt-get install -y curl xz-utils ca-certificates
-        # AOSP prebuilts are published as tarballs under the mirror on cas.
-        # Fallback: gitiles archive of just the clang-r487747c subdir.
-        URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r487747c.tar.gz"
-        curl -sSL -o clang.tar.gz "$URL"
-        mkdir -p clang-r487747c
-        tar -xzf clang.tar.gz -C clang-r487747c
-        ls clang-r487747c/bin/clang
+        # Partial + sparse clone of the prebuilts repo — we only need the
+        # clang-r487747c subdirectory, not the whole 20+ GB tree.
+        git clone --filter=blob:none --no-checkout --depth=1 \
+          https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 pb
+        cd pb
+        git sparse-checkout init --cone
+        git sparse-checkout set clang-r487747c
+        git checkout
+        ls -la clang-r487747c/bin/clang
         clang-r487747c/bin/clang --version | head -3
 
     - name: Build kernelsu.ko with KPM enabled (AOSP clang)
       run: |
         set -eux
         KMI=${{ matrix.kmi }}
-        AOSP_CLANG=/opt/aosp/clang-r487747c/bin
+        AOSP_CLANG=/opt/aosp/pb/clang-r487747c/bin
         git config --global --add safe.directory "$(pwd)"
         cd kernel
         sed -i 's/kernelsu-objs/kpm_ksu1-objs/' Kbuild Makefile 2>/dev/null || true
