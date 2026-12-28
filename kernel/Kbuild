@@ -80,17 +80,6 @@ kernelsu-objs += kpm/super_access.o
 kernelsu-objs += kpm/kploader.o
 kernelsu-objs += kpm/kplo.o
 
-# KPMs are built with aarch64-elf-gcc and don't emit KCFI type-hash
-# prefixes on their functions, nor do they check type hashes at their
-# call sites. If OUR module emits KCFI prefixes on helpers that KPMs
-# call indirectly (via function-pointer slots), the KPM lands at the
-# hash word instead of the first real instruction and the CPU sees
-# an undefined opcode. Compile the KPM-facing TU (compact.c) with
-# -fno-sanitize=kcfi so no hash prefixes are emitted on its functions.
-CFLAGS_kpm/compact.o += -fno-sanitize=kcfi
-CFLAGS_kpm/kploader.o += -fno-sanitize=kcfi
-CFLAGS_kpm/kpm.o += -fno-sanitize=kcfi
-
 ccflags-y += -I$(srctree)/security/selinux -I$(srctree)/security/selinux/include
 ccflags-y += -I$(objtree)/security/selinux -include $(srctree)/include/uapi/asm-generic/errno.h
 
