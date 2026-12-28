@@ -135,21 +135,39 @@ static struct kpm_kprobe_wrap *kpm_probe_find_by_kp(struct kprobe *p)
 
 static unsigned long kpm_dispatch_hits = 0;
 
-/* Dispatcher is an extremely hot path (every syscall at the hooked
- * address lands here). With AOSP clang r487747c matching the kernel's
- * KCFI type-hashes, we can safely route to the KPM's user callbacks. */
-static __nocfi int kpm_kprobe_dispatch_pre(struct kprobe *p, struct pt_regs *regs)
+/* The kernel calls pre_handler through a KCFI-checked indirect call:
+ * it reads the 4-byte type-hash word immediately before the target
+ * function and compares to kprobe_pre_handler_t's expected hash.
+ * If the dispatcher is marked __nocfi, clang omits the prefix, the
+ * kernel reads garbage, mismatches, and takes the KCFI trap -> we see
+ * "Undefined instruction, comm:our_lib" at a module address.
+ *
+ * Give the dispatcher proper KCFI metadata so kernel can call it. The
+ * user_pre callback inside the KPM has no KCFI prefix (aarch64-elf-gcc
+ * KPMs), so route that indirect call through a minimal __nocfi thunk
+ * that suppresses the check at THAT call site only. */
+static __nocfi int kpm_invoke_user_pre(kpm_kprobe_pre_t fn, void *a, void *b)
+{
+    return fn(a, b);
+}
+
+static __nocfi void kpm_invoke_user_post(kpm_kprobe_post_t fn, void *a, void *b, unsigned long f)
+{
+    fn(a, b, f);
+}
+
+static int kpm_kprobe_dispatch_pre(struct kprobe *p, struct pt_regs *regs)
 {
     struct kpm_kprobe_wrap *w = kpm_probe_find_by_kp(p);
     kpm_dispatch_hits++;
-    if (w && w->user_pre) return w->user_pre((void *)p, (void *)regs);
+    if (w && w->user_pre) return kpm_invoke_user_pre(w->user_pre, (void *)p, (void *)regs);
     return 0;
 }
 
-static __nocfi void kpm_kprobe_dispatch_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+static void kpm_kprobe_dispatch_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
 {
     struct kpm_kprobe_wrap *w = kpm_probe_find_by_kp(p);
-    if (w && w->user_post) w->user_post((void *)p, (void *)regs, flags);
+    if (w && w->user_post) kpm_invoke_user_post(w->user_post, (void *)p, (void *)regs, flags);
 }
 
 static __nocfi void *kpm_kprobe_install(const char *symbol, kpm_kprobe_pre_t pre, kpm_kprobe_post_t post)
