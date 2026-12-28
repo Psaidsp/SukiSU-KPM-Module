@@ -21,42 +21,19 @@ jobs:
     - name: Checkout source code
       uses: actions/checkout@v6
 
-    - name: First inspect ddk-min's bundled clang version
-      run: |
-        set -eux
-        which clang || true
-        clang --version | head -3 || true
-        ls /opt/ddk 2>/dev/null || true
-
-    - name: Fetch AOSP clang r487747c (matches Pixel 6a kernel's toolchain)
-      run: |
-        set -eux
-        # Pixel 6a 6.1.162 kernel /proc/version:
-        #   Android (10087095, +pgo, +bolt, +lto, -mlgo, based on r487747c)
-        #   clang version 17.0.2 ... toolchain/llvm-project d9f89f4d
-        # KCFI type-hashes depend on the clang version; building our module
-        # with a different clang gives mismatched hashes, and kernel's
-        # indirect-call CFI check kills us at the kprobe dispatcher.
-        # Use the identical AOSP prebuilt clang so hashes match.
-        apt-get update && apt-get install -y git-core ca-certificates xz-utils
-        mkdir -p /opt/aosp
-        cd /opt/aosp
-        # Partial + sparse clone of the prebuilts repo — we only need the
-        # clang-r487747c subdirectory, not the whole 20+ GB tree.
-        git clone --filter=blob:none --no-checkout --depth=1 \
-          https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86 pb
-        cd pb
-        git sparse-checkout init --cone
-        git sparse-checkout set clang-r487747c
-        git checkout
-        ls -la clang-r487747c/bin/clang
-        clang-r487747c/bin/clang --version | head -3
-
-    - name: Build kernelsu.ko with KPM enabled (AOSP clang)
+    - name: Build kernelsu.ko with KPM (full LLVM toolchain, matches kernel)
       run: |
         set -eux
         KMI=${{ matrix.kmi }}
-        AOSP_CLANG=/opt/aosp/pb/clang-r487747c/bin
+        # Container already ships /opt/ddk/clang/clang-r487747c — the SAME
+        # clang build Google used for the device kernel (confirmed via
+        # /proc/version prefix). Point ALL tools at it and set LLVM=1
+        # LLVM_IAS=1 so Kbuild uses the LLVM toolchain uniformly. Without
+        # these, clang might invoke the integrated assembler differently
+        # or emit KCFI metadata inconsistently with the kernel's build,
+        # and kernel's KCFI check kills us at indirect-call sites.
+        CLANG_DIR=/opt/ddk/clang/clang-r487747c/bin
+        clang --version | head -1
         git config --global --add safe.directory "$(pwd)"
         cd kernel
         sed -i 's/kernelsu-objs/kpm_ksu1-objs/' Kbuild Makefile 2>/dev/null || true
@@ -79,25 +56,26 @@ jobs:
         done
         gcc -O2 -I"$SRC/scripts/mod" -I"$SRC/scripts/include" -I"$KDIR/scripts/mod" -o "$KDIR/scripts/mod/modpost" "$MODPOST" "$MODS/sumversion.c" $SRCS /tmp/file2alias.o || true
 
-        # Use AOSP clang + its tools so KCFI type hashes match the kernel.
-        export PATH="$AOSP_CLANG:$PATH"
         CONFIG_KSU=m CONFIG_KPM=y KBUILD_MODPOST_WARN=1 \
-          CC="$AOSP_CLANG/clang" \
-          LD="$AOSP_CLANG/ld.lld" \
-          AR="$AOSP_CLANG/llvm-ar" \
-          NM="$AOSP_CLANG/llvm-nm" \
-          OBJCOPY="$AOSP_CLANG/llvm-objcopy" \
-          OBJDUMP="$AOSP_CLANG/llvm-objdump" \
-          STRIP="$AOSP_CLANG/llvm-strip" \
-          HOSTCC="$AOSP_CLANG/clang" \
-          HOSTCXX="$AOSP_CLANG/clang++" \
+          CC="$CLANG_DIR/clang" \
+          LD="$CLANG_DIR/ld.lld" \
+          AR="$CLANG_DIR/llvm-ar" \
+          NM="$CLANG_DIR/llvm-nm" \
+          OBJCOPY="$CLANG_DIR/llvm-objcopy" \
+          OBJDUMP="$CLANG_DIR/llvm-objdump" \
+          STRIP="$CLANG_DIR/llvm-strip" \
+          READELF="$CLANG_DIR/llvm-readelf" \
+          HOSTCC="$CLANG_DIR/clang" \
+          HOSTCXX="$CLANG_DIR/clang++" \
+          HOSTLD="$CLANG_DIR/ld.lld" \
+          HOSTAR="$CLANG_DIR/llvm-ar" \
           LLVM=1 LLVM_IAS=1 \
           make LOCALVERSION="-android14-11-g9dd05ae3a1de-ab16261587"
 
         mkdir -p ../out
         cp *.ko ../out/kpm_ksu1.ko
         ls -la ../out
-        "$AOSP_CLANG/clang" --version | head -1
+        "$CLANG_DIR/llvm-readelf" -p .note.Linux ../out/kpm_ksu1.ko 2>/dev/null | head -20 || true
 
     - name: Upload artifact
       uses: actions/upload-artifact@v7
