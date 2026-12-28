@@ -213,21 +213,51 @@ static __nocfi void *kpm_kprobe_install(const char *symbol, kpm_kprobe_pre_t pre
     return w;
 }
 
+/* Root-cause fix 2026-12-28:
+ *
+ * The previous implementation called unregister_kprobe() synchronously
+ * from the ksud ioctl path. On a hot kprobe target (do_sys_openat2,
+ * __arm64_sys_openat, anything hit by ksud's own syscalls),
+ * unregister_kprobe() runs:
+ *   1. synchronize_rcu_tasks()  — needs every task to context-switch
+ *   2. stop_machine()           — needs every CPU at a safe parking point
+ *   3. synchronize_rcu()        — needs every RCU reader to exit
+ *
+ * ksud is the task calling the ioctl. It is scheduled and inside a
+ * syscall → it cannot context-switch voluntarily. Every openat it
+ * issues enters the kprobe trap → acquires an RCU read section via the
+ * dispatcher's find_by_kp. synchronize_rcu_tasks() therefore never
+ * observes a quiescent transition for ksud, stop_machine() never
+ * starts, workqueues on other CPUs starve (pstore showed
+ * kbase_pm_gpu_poweroff_wait_wq and ufshcd_ungate_work pending for 50s),
+ * and the RCU stall detector trips the kernel panic (reboot reason 0xbaba).
+ *
+ * Fix: don't unregister. The kprobe stays installed for the lifetime
+ * of kpm_ksu1 (= next reboot). We just null the user callbacks on the
+ * wrap and keep the slot allocated. The dispatcher (kpm_kprobe_dispatch_pre)
+ * does `if (w && w->user_pre) kpm_invoke_user_pre(...)` — with
+ * w->user_pre cleared, it returns 0 immediately. Per-fire cost when
+ * no user is attached is ~10ns (find_by_kp walk + null check). This
+ * is safe to call from any context: writing a pointer under the probe
+ * lock is atomic and does not require RCU synchronization.
+ *
+ * Trade-off: `kpm unload` of a KPM that installed a kprobe cannot
+ * reclaim that slot until reboot. KPM_MAX_PROBES caps total usage.
+ * We never approach the cap in practice.
+ */
 static void kpm_kprobe_remove(void *handle)
 {
     struct kpm_kprobe_wrap *w = handle;
-    struct kprobe *kp;
-    int i;
     unsigned long flags;
     if (!w) return;
-    kp = (struct kprobe *)w->kp_zone;
-    unregister_kprobe(kp);
     spin_lock_irqsave(&kpm_probe_lock, flags);
-    for (i = 0; i < KPM_MAX_PROBES; i++) {
-        if (kpm_probe_slots[i] == w) { kpm_probe_slots[i] = NULL; break; }
-    }
+    w->user_pre = NULL;
+    w->user_post = NULL;
     spin_unlock_irqrestore(&kpm_probe_lock, flags);
-    kfree(w);
+    /* Deliberately NOT: unregister_kprobe, slot clear, kfree(w).
+     * The wrap stays reachable via kpm_probe_slots[] so a late trap
+     * sees a valid (w, w->user_pre==NULL) pair. kfree would let a
+     * concurrent dispatcher see freed memory. */
 }
 
 /* Pull pt_regs register access into a helper so KPMs don't depend on the
