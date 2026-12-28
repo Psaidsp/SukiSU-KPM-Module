@@ -246,19 +246,27 @@ static void kpm_get_current_comm(char *out, int out_len)
 {
     unsigned long sp_el0;
     unsigned long copy_len;
-    if (!out || out_len <= 0) return;
+    pr_info("kpm_get_current_comm: enter out=%p out_len=%d\n", out, out_len);
+    if (!out || out_len <= 0) { pr_info("kpm_gcc: bad args\n"); return; }
     if (!kpm_p_get_task_comm) {
+        pr_info("kpm_gcc: resolving __get_task_comm\n");
         kpm_p_get_task_comm = (void *)kallsyms_lookup_name("__get_task_comm");
+        pr_info("kpm_gcc: resolved to %p\n", kpm_p_get_task_comm);
         if (!kpm_p_get_task_comm) {
             out[0] = 0;
+            pr_info("kpm_gcc: NULL symbol, returning\n");
             return;
         }
     }
     copy_len = (unsigned long)out_len;
     if (copy_len > KPM_TASK_COMM_LEN) copy_len = KPM_TASK_COMM_LEN;
     asm("mrs %0, sp_el0" : "=r"(sp_el0));
+    pr_info("kpm_gcc: sp_el0=%lx copy_len=%lu\n", sp_el0, copy_len);
+    pr_info("kpm_gcc: about to call get_task_comm\n");
     kpm_p_get_task_comm(out, copy_len, (void *)sp_el0);
+    pr_info("kpm_gcc: back from get_task_comm, out=%.16s\n", out);
     out[KPM_TASK_COMM_LEN - 1] = 0;
+    pr_info("kpm_gcc: done\n");
 }
 
 /* strncpy_from_user via kallsyms. Kernel signature:
