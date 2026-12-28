@@ -133,20 +133,20 @@ static struct kpm_kprobe_wrap *kpm_probe_find_by_kp(struct kprobe *p)
     return hit;
 }
 
-static int kpm_kprobe_dispatch_pre(struct kprobe *p, struct pt_regs *regs)
+static __nocfi int kpm_kprobe_dispatch_pre(struct kprobe *p, struct pt_regs *regs)
 {
     struct kpm_kprobe_wrap *w = kpm_probe_find_by_kp(p);
     if (w && w->user_pre) return w->user_pre((void *)p, (void *)regs);
     return 0;
 }
 
-static void kpm_kprobe_dispatch_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
+static __nocfi void kpm_kprobe_dispatch_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
 {
     struct kpm_kprobe_wrap *w = kpm_probe_find_by_kp(p);
     if (w && w->user_post) w->user_post((void *)p, (void *)regs, flags);
 }
 
-static void *kpm_kprobe_install(const char *symbol, kpm_kprobe_pre_t pre, kpm_kprobe_post_t post)
+static __nocfi void *kpm_kprobe_install(const char *symbol, kpm_kprobe_pre_t pre, kpm_kprobe_post_t post)
 {
     struct kpm_kprobe_wrap *w;
     struct kprobe *kp;
@@ -242,31 +242,27 @@ static void *kpm_get_current_task(void)
 #define KPM_TASK_COMM_LEN 16
 static char *(*kpm_p_get_task_comm)(char *buf, unsigned long len, void *tsk) = NULL;
 
-static void kpm_get_current_comm(char *out, int out_len)
+/* __nocfi disables CFI's type-signature check at indirect call sites in this
+ * function. Required because kallsyms-resolved function pointers lose their
+ * original type-hash at the raw-void*-to-funcptr cast, and CFI then kills us
+ * (comm:our_lib PC:kpm_get_current_comm+0x74). */
+static __nocfi void kpm_get_current_comm(char *out, int out_len)
 {
     unsigned long sp_el0;
     unsigned long copy_len;
-    pr_info("kpm_get_current_comm: enter out=%p out_len=%d\n", out, out_len);
-    if (!out || out_len <= 0) { pr_info("kpm_gcc: bad args\n"); return; }
+    if (!out || out_len <= 0) return;
     if (!kpm_p_get_task_comm) {
-        pr_info("kpm_gcc: resolving __get_task_comm\n");
         kpm_p_get_task_comm = (void *)kallsyms_lookup_name("__get_task_comm");
-        pr_info("kpm_gcc: resolved to %p\n", kpm_p_get_task_comm);
         if (!kpm_p_get_task_comm) {
             out[0] = 0;
-            pr_info("kpm_gcc: NULL symbol, returning\n");
             return;
         }
     }
     copy_len = (unsigned long)out_len;
     if (copy_len > KPM_TASK_COMM_LEN) copy_len = KPM_TASK_COMM_LEN;
     asm("mrs %0, sp_el0" : "=r"(sp_el0));
-    pr_info("kpm_gcc: sp_el0=%lx copy_len=%lu\n", sp_el0, copy_len);
-    pr_info("kpm_gcc: about to call get_task_comm\n");
     kpm_p_get_task_comm(out, copy_len, (void *)sp_el0);
-    pr_info("kpm_gcc: back from get_task_comm, out=%.16s\n", out);
     out[KPM_TASK_COMM_LEN - 1] = 0;
-    pr_info("kpm_gcc: done\n");
 }
 
 /* strncpy_from_user via kallsyms. Kernel signature:
@@ -275,7 +271,7 @@ static void kpm_get_current_comm(char *out, int out_len)
  * still cap defensively to avoid unbounded copies on wrong input. */
 static long (*kpm_p_strncpy_from_user)(char *, const void __user *, long) = NULL;
 
-static long kpm_strncpy_from_user_safe(char *dst, const void __user *src, long max)
+static __nocfi long kpm_strncpy_from_user_safe(char *dst, const void __user *src, long max)
 {
     if (!dst || !src || max <= 0) return -1;
     if (max > 4096) max = 4096;    /* safety cap */
