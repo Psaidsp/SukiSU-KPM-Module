@@ -26,6 +26,9 @@
 #include <linux/slab.h>
 #include <linux/kprobes.h>
 #include <linux/sched.h>
+#include <linux/cred.h>
+#include <linux/uprobes.h>
+#include <linux/namei.h>
 #include "infra/symbol_resolver.h"
 #include "kpm.h"
 #include "compact.h"
@@ -336,6 +339,180 @@ static __nocfi long kpm_strncpy_from_user_safe(char *dst, const void __user *src
     return kpm_p_strncpy_from_user(dst, src, max);
 }
 
+/* ===========================================================================
+ * Luke-stack additions (2026-12-28 round 2): uid/gid, uprobe, fd->rdev.
+ *
+ * These unblock the Luke-style spoofer categories that pure kprobe-on-syscall
+ * can't reach:
+ *   - current uid/gid: needed to filter spoofs to only app uids (>=10000)
+ *     so system services aren't affected.
+ *   - uprobe: __system_property_get / AMediaDrm_getPropertyString /
+ *     vkGetPhysicalDeviceProperties live in libc.so / libmediandk.so /
+ *     vulkan.so — userspace functions. kprobe doesn't fire in userspace;
+ *     uprobe does. Registers at (inode of library, function offset in file).
+ *   - fd->rdev: ioctl filter on MediaDrm HAL, sensor HAL, socket ioctls
+ *     need to know which device (char-dev major:minor) the fd references.
+ * ======================================================================== */
+
+/* -- current task uid/gid, read from struct cred via known kernel headers.
+ *
+ * __task_cred() is an rcu_dereference of task->real_cred. In a kprobe or
+ * uprobe handler we are either in a syscall path (RCU read-locked by the
+ * syscall entry) or in a trap context where RCU readers are implicitly
+ * safe. We don't need to take an extra RCU read lock. The returned cred
+ * pointer is valid for the duration of this call (next scheduler
+ * preemption point would end the RCU section, but we return before that). */
+static unsigned int kpm_current_uid(void)
+{
+    const struct cred *cred = __task_cred(current);
+    return cred ? __kuid_val(cred->uid) : 0xffffffff;
+}
+
+static unsigned int kpm_current_gid(void)
+{
+    const struct cred *cred = __task_cred(current);
+    return cred ? __kgid_val(cred->gid) : 0xffffffff;
+}
+
+/* -- fd -> rdev. Used to filter ioctl kprobes by which device the fd points
+ *    at (e.g., /dev/mediadrm* has major 10 subdevice; /dev/sensor* varies).
+ *    Returns 0 on failure so callers can early-exit. */
+static unsigned int kpm_fd_to_rdev(int fd)
+{
+    struct fd f = fdget(fd);
+    unsigned int dev = 0;
+    if (!f.file) return 0;
+    if (f.file->f_inode && S_ISCHR(f.file->f_inode->i_mode))
+        dev = (unsigned int)f.file->f_inode->i_rdev;
+    fdput(f);
+    return dev;
+}
+
+/* -- uprobe infra: identical wrap/slot pattern to kprobes, so safe-remove
+ *    and KCFI gotchas carry straight through.
+ *
+ * Why uprobe_register's same deadlock class as unregister_kprobe applies
+ * here: uprobe_unregister() synchronizes via SRCU + delayed_uprobe_remove
+ * work. On a hot symbol (__system_property_get fires tens of times per
+ * app init), removing while traffic is in-flight queues a lot of pending
+ * work; if ksud is the removing caller and ksud itself is triggering the
+ * uprobe via its own libc calls (likely), same quiescence trap as
+ * [[luke-stack-wiki::kpm_kprobe_remove]]. So we apply the same fix:
+ * kpm_uprobe_remove nulls user_pre, never calls uprobe_unregister.
+ */
+struct kpm_uprobe_wrap {
+    struct uprobe_consumer uc;      /* kernel-visible consumer */
+    kpm_kprobe_pre_t user_pre;      /* KPM-provided handler */
+    kpm_kprobe_post_t user_post;    /* ret-handler if non-null */
+    struct inode *inode;            /* held via ihold() for wrap lifetime */
+    loff_t offset;
+    struct kpm_uprobe_wrap *self;
+};
+
+#define KPM_MAX_UPROBES 32
+static struct kpm_uprobe_wrap *kpm_uprobe_slots[KPM_MAX_UPROBES];
+static DEFINE_SPINLOCK(kpm_uprobe_lock);
+
+static int kpm_uprobe_dispatch_handler(struct uprobe_consumer *uc,
+                                        struct pt_regs *regs)
+{
+    struct kpm_uprobe_wrap *w = container_of(uc, struct kpm_uprobe_wrap, uc);
+    if (w && w->user_pre)
+        return kpm_invoke_user_pre(w->user_pre, (void *)uc, (void *)regs);
+    return 0;
+}
+
+static int kpm_uprobe_dispatch_ret_handler(struct uprobe_consumer *uc,
+                                            unsigned long func,
+                                            struct pt_regs *regs)
+{
+    struct kpm_uprobe_wrap *w = container_of(uc, struct kpm_uprobe_wrap, uc);
+    if (w && w->user_post)
+        kpm_invoke_user_post(w->user_post, (void *)uc, (void *)regs, func);
+    return 0;
+}
+
+static __nocfi void *kpm_uprobe_install(const char *lib_path,
+                                         unsigned long offset,
+                                         kpm_kprobe_pre_t pre,
+                                         kpm_kprobe_post_t post)
+{
+    struct kpm_uprobe_wrap *w;
+    struct path p;
+    struct inode *inode;
+    int rc, i, slot = -1;
+    unsigned long flags;
+
+    if (!lib_path || !pre) return NULL;
+
+    rc = kern_path(lib_path, LOOKUP_FOLLOW, &p);
+    if (rc) {
+        pr_err("kpm: kpm_uprobe_install(%s) kern_path rc=%d\n", lib_path, rc);
+        return NULL;
+    }
+    inode = d_backing_inode(p.dentry);
+    if (!inode) {
+        pr_err("kpm: kpm_uprobe_install(%s) no backing inode\n", lib_path);
+        path_put(&p);
+        return NULL;
+    }
+    ihold(inode);
+    path_put(&p);
+
+    w = kzalloc(sizeof(*w), GFP_KERNEL);
+    if (!w) { iput(inode); return NULL; }
+
+    w->uc.handler = kpm_uprobe_dispatch_handler;
+    if (post) w->uc.ret_handler = kpm_uprobe_dispatch_ret_handler;
+    w->user_pre = pre;
+    w->user_post = post;
+    w->inode = inode;
+    w->offset = offset;
+    w->self = w;
+
+    spin_lock_irqsave(&kpm_uprobe_lock, flags);
+    for (i = 0; i < KPM_MAX_UPROBES; i++) {
+        if (!kpm_uprobe_slots[i]) { kpm_uprobe_slots[i] = w; slot = i; break; }
+    }
+    spin_unlock_irqrestore(&kpm_uprobe_lock, flags);
+    if (slot < 0) {
+        pr_err("kpm: kpm_uprobe_install(%s) no free slots\n", lib_path);
+        iput(inode); kfree(w);
+        return NULL;
+    }
+
+    rc = uprobe_register(inode, offset, &w->uc);
+    if (rc) {
+        pr_err("kpm: uprobe_register(%s+0x%lx) rc=%d\n",
+               lib_path, offset, rc);
+        spin_lock_irqsave(&kpm_uprobe_lock, flags);
+        kpm_uprobe_slots[slot] = NULL;
+        spin_unlock_irqrestore(&kpm_uprobe_lock, flags);
+        iput(inode); kfree(w);
+        return NULL;
+    }
+    pr_info("kpm: kpm_uprobe_install(%s+0x%lx) slot=%d ok\n",
+            lib_path, offset, slot);
+    return w;
+}
+
+/* Same safe-remove pattern as kpm_kprobe_remove: null the user callbacks,
+ * leave the uprobe registered. Removing a hot uprobe from ksud context
+ * would deadlock on the same uprobe-SRCU/quiescence class as kprobes.
+ * The wrap stays reachable so late uprobe hits see a valid (w, NULL) pair
+ * and return 0. inode ref is kept for the KPM module's lifetime. */
+static void kpm_uprobe_remove(void *handle)
+{
+    struct kpm_uprobe_wrap *w = handle;
+    unsigned long flags;
+    if (!w) return;
+    spin_lock_irqsave(&kpm_uprobe_lock, flags);
+    w->user_pre = NULL;
+    w->user_post = NULL;
+    spin_unlock_irqrestore(&kpm_uprobe_lock, flags);
+    /* Deliberately NOT: uprobe_unregister, iput(inode), kfree(w). */
+}
+
 struct CompactAddressSymbol {
     const char *symbol_name;
     void *addr;
@@ -362,7 +539,13 @@ static struct CompactAddressSymbol address_symbol[] = {
     { "kpm_pt_regs_arg", &kpm_pt_regs_arg },
     { "kpm_get_current_task", &kpm_get_current_task },
     { "kpm_get_current_comm", &kpm_get_current_comm },
-    { "kpm_strncpy_from_user_safe", &kpm_strncpy_from_user_safe }
+    { "kpm_strncpy_from_user_safe", &kpm_strncpy_from_user_safe },
+    /* Luke-stack round 2 (2026-12-28): uid/gid, uprobe, fd->rdev */
+    { "kpm_current_uid", &kpm_current_uid },
+    { "kpm_current_gid", &kpm_current_gid },
+    { "kpm_fd_to_rdev", &kpm_fd_to_rdev },
+    { "kpm_uprobe_install", &kpm_uprobe_install },
+    { "kpm_uprobe_remove", &kpm_uprobe_remove }
 };
 
 unsigned long sukisu_compact_find_symbol(const char *name)
