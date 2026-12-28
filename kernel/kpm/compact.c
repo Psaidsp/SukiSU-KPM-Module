@@ -133,30 +133,23 @@ static struct kpm_kprobe_wrap *kpm_probe_find_by_kp(struct kprobe *p)
     return hit;
 }
 
-/* Count hits so we know the dispatcher fires. Expose through control
- * command in a later pass. */
 static unsigned long kpm_dispatch_hits = 0;
 
-/* Dispatcher is an extremely hot path on this kernel: every syscall at
- * the hooked address lands here. ANY mistake ends in a panic at a
- * random syscall site (comm:whatever).
- *
- * v1: no indirect user callback at all — just count hits. Prove the
- * install + dispatch path itself is clean before we add CFI-mismatched
- * callbacks from KPM space. */
+/* Dispatcher is an extremely hot path (every syscall at the hooked
+ * address lands here). With AOSP clang r487747c matching the kernel's
+ * KCFI type-hashes, we can safely route to the KPM's user callbacks. */
 static __nocfi int kpm_kprobe_dispatch_pre(struct kprobe *p, struct pt_regs *regs)
 {
+    struct kpm_kprobe_wrap *w = kpm_probe_find_by_kp(p);
     kpm_dispatch_hits++;
-    (void)p;
-    (void)regs;
+    if (w && w->user_pre) return w->user_pre((void *)p, (void *)regs);
     return 0;
 }
 
 static __nocfi void kpm_kprobe_dispatch_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
 {
-    (void)p;
-    (void)regs;
-    (void)flags;
+    struct kpm_kprobe_wrap *w = kpm_probe_find_by_kp(p);
+    if (w && w->user_post) w->user_post((void *)p, (void *)regs, flags);
 }
 
 static __nocfi void *kpm_kprobe_install(const char *symbol, kpm_kprobe_pre_t pre, kpm_kprobe_post_t post)

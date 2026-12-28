@@ -21,9 +21,33 @@ jobs:
     - name: Checkout source code
       uses: actions/checkout@v6
 
-    - name: Build kernelsu.ko with KPM enabled
+    - name: Fetch AOSP clang r487747c (matches Pixel 6a kernel's toolchain)
       run: |
+        set -eux
+        # Pixel 6a 6.1.162 kernel /proc/version:
+        #   Android (10087095, +pgo, +bolt, +lto, -mlgo, based on r487747c)
+        #   clang version 17.0.2 ... toolchain/llvm-project d9f89f4d
+        # KCFI type-hashes depend on the clang version; building our module
+        # with a different clang gives mismatched hashes, and kernel's
+        # indirect-call CFI check kills us at the kprobe dispatcher.
+        # Use the identical AOSP prebuilt clang so hashes match.
+        mkdir -p /opt/aosp
+        cd /opt/aosp
+        apt-get install -y curl xz-utils ca-certificates
+        # AOSP prebuilts are published as tarballs under the mirror on cas.
+        # Fallback: gitiles archive of just the clang-r487747c subdir.
+        URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/clang-r487747c.tar.gz"
+        curl -sSL -o clang.tar.gz "$URL"
+        mkdir -p clang-r487747c
+        tar -xzf clang.tar.gz -C clang-r487747c
+        ls clang-r487747c/bin/clang
+        clang-r487747c/bin/clang --version | head -3
+
+    - name: Build kernelsu.ko with KPM enabled (AOSP clang)
+      run: |
+        set -eux
         KMI=${{ matrix.kmi }}
+        AOSP_CLANG=/opt/aosp/clang-r487747c/bin
         git config --global --add safe.directory "$(pwd)"
         cd kernel
         sed -i 's/kernelsu-objs/kpm_ksu1-objs/' Kbuild Makefile 2>/dev/null || true
@@ -46,11 +70,25 @@ jobs:
         done
         gcc -O2 -I"$SRC/scripts/mod" -I"$SRC/scripts/include" -I"$KDIR/scripts/mod" -o "$KDIR/scripts/mod/modpost" "$MODPOST" "$MODS/sumversion.c" $SRCS /tmp/file2alias.o || true
 
-        CONFIG_KSU=m CONFIG_KPM=y KBUILD_MODPOST_WARN=1 CC=clang make LOCALVERSION="-android14-11-g9dd05ae3a1de-ab16261587"
+        # Use AOSP clang + its tools so KCFI type hashes match the kernel.
+        export PATH="$AOSP_CLANG:$PATH"
+        CONFIG_KSU=m CONFIG_KPM=y KBUILD_MODPOST_WARN=1 \
+          CC="$AOSP_CLANG/clang" \
+          LD="$AOSP_CLANG/ld.lld" \
+          AR="$AOSP_CLANG/llvm-ar" \
+          NM="$AOSP_CLANG/llvm-nm" \
+          OBJCOPY="$AOSP_CLANG/llvm-objcopy" \
+          OBJDUMP="$AOSP_CLANG/llvm-objdump" \
+          STRIP="$AOSP_CLANG/llvm-strip" \
+          HOSTCC="$AOSP_CLANG/clang" \
+          HOSTCXX="$AOSP_CLANG/clang++" \
+          LLVM=1 LLVM_IAS=1 \
+          make LOCALVERSION="-android14-11-g9dd05ae3a1de-ab16261587"
 
         mkdir -p ../out
         cp *.ko ../out/kpm_ksu1.ko
         ls -la ../out
+        "$AOSP_CLANG/clang" --version | head -1
 
     - name: Upload artifact
       uses: actions/upload-artifact@v7
