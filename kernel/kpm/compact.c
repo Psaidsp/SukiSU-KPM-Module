@@ -94,52 +94,115 @@ static int kpm_compat_copy_to_user(void __user *to, const void *from, int n)
 typedef int  (*kpm_kprobe_pre_t)(void *kp, void *regs);
 typedef void (*kpm_kprobe_post_t)(void *kp, void *regs, unsigned long flags);
 
+/* Because our .ko can be built against 6.1.166 sources but loaded on a
+ * 6.1.162 kernel (or the reverse), struct kprobe layouts can diverge,
+ * and a tight kzalloc(sizeof(struct kprobe)) lets the kernel write past
+ * our allocation and corrupt the slab — delayed-panic in rb_next from
+ * a timer tick is the typical symptom.
+ *
+ * Reserve a very generous header for struct kprobe, so no matter which
+ * kernel version actually consumes it, writes stay inside our buffer.
+ * User callbacks live AFTER this zone so they can't be clobbered. */
+#define KPM_KPROBE_ZONE 4096
+
 struct kpm_kprobe_wrap {
-    struct kprobe kp;
+    unsigned char kp_zone[KPM_KPROBE_ZONE];    /* struct kprobe lives here */
     kpm_kprobe_pre_t  user_pre;
     kpm_kprobe_post_t user_post;
+    void *self;                                 /* self-ptr: used by dispatcher
+                                                 * to find the wrapper from the
+                                                 * struct kprobe pointer */
 };
+
+/* Global registry: one slot per simultaneously-installed probe. */
+#define KPM_MAX_PROBES 16
+static struct kpm_kprobe_wrap *kpm_probe_slots[KPM_MAX_PROBES];
+static DEFINE_SPINLOCK(kpm_probe_lock);
+
+static struct kpm_kprobe_wrap *kpm_probe_find_by_kp(struct kprobe *p)
+{
+    int i;
+    unsigned long flags;
+    struct kpm_kprobe_wrap *hit = NULL;
+    spin_lock_irqsave(&kpm_probe_lock, flags);
+    for (i = 0; i < KPM_MAX_PROBES; i++) {
+        struct kpm_kprobe_wrap *w = kpm_probe_slots[i];
+        if (w && (struct kprobe *)w->kp_zone == p) { hit = w; break; }
+    }
+    spin_unlock_irqrestore(&kpm_probe_lock, flags);
+    return hit;
+}
 
 static int kpm_kprobe_dispatch_pre(struct kprobe *p, struct pt_regs *regs)
 {
-    struct kpm_kprobe_wrap *w = container_of(p, struct kpm_kprobe_wrap, kp);
-    if (w->user_pre) return w->user_pre((void *)p, (void *)regs);
+    struct kpm_kprobe_wrap *w = kpm_probe_find_by_kp(p);
+    if (w && w->user_pre) return w->user_pre((void *)p, (void *)regs);
     return 0;
 }
 
 static void kpm_kprobe_dispatch_post(struct kprobe *p, struct pt_regs *regs, unsigned long flags)
 {
-    struct kpm_kprobe_wrap *w = container_of(p, struct kpm_kprobe_wrap, kp);
-    if (w->user_post) w->user_post((void *)p, (void *)regs, flags);
+    struct kpm_kprobe_wrap *w = kpm_probe_find_by_kp(p);
+    if (w && w->user_post) w->user_post((void *)p, (void *)regs, flags);
 }
 
 static void *kpm_kprobe_install(const char *symbol, kpm_kprobe_pre_t pre, kpm_kprobe_post_t post)
 {
     struct kpm_kprobe_wrap *w;
-    int rc;
+    struct kprobe *kp;
+    int rc, i, slot = -1;
+    unsigned long flags;
+
     if (!symbol || !pre) return NULL;
     w = kzalloc(sizeof(*w), GFP_KERNEL);
     if (!w) return NULL;
-    w->kp.symbol_name = symbol;
-    w->kp.pre_handler = kpm_kprobe_dispatch_pre;
-    if (post) w->kp.post_handler = kpm_kprobe_dispatch_post;
+
+    kp = (struct kprobe *)w->kp_zone;    /* kernel writes stay inside kp_zone */
+    kp->symbol_name = symbol;
+    kp->pre_handler = kpm_kprobe_dispatch_pre;
+    if (post) kp->post_handler = kpm_kprobe_dispatch_post;
     w->user_pre = pre;
     w->user_post = post;
-    rc = register_kprobe(&w->kp);
-    if (rc) {
-        pr_err("kpm: kpm_kprobe_install(%s) failed rc=%d\n", symbol, rc);
+    w->self = w;
+
+    spin_lock_irqsave(&kpm_probe_lock, flags);
+    for (i = 0; i < KPM_MAX_PROBES; i++) {
+        if (!kpm_probe_slots[i]) { kpm_probe_slots[i] = w; slot = i; break; }
+    }
+    spin_unlock_irqrestore(&kpm_probe_lock, flags);
+    if (slot < 0) {
+        pr_err("kpm: kpm_kprobe_install(%s) no free slots\n", symbol);
         kfree(w);
         return NULL;
     }
-    pr_info("kpm: kpm_kprobe_install(%s) ok\n", symbol);
+
+    rc = register_kprobe(kp);
+    if (rc) {
+        pr_err("kpm: kpm_kprobe_install(%s) register_kprobe rc=%d\n", symbol, rc);
+        spin_lock_irqsave(&kpm_probe_lock, flags);
+        kpm_probe_slots[slot] = NULL;
+        spin_unlock_irqrestore(&kpm_probe_lock, flags);
+        kfree(w);
+        return NULL;
+    }
+    pr_info("kpm: kpm_kprobe_install(%s) slot=%d ok\n", symbol, slot);
     return w;
 }
 
 static void kpm_kprobe_remove(void *handle)
 {
     struct kpm_kprobe_wrap *w = handle;
+    struct kprobe *kp;
+    int i;
+    unsigned long flags;
     if (!w) return;
-    unregister_kprobe(&w->kp);
+    kp = (struct kprobe *)w->kp_zone;
+    unregister_kprobe(kp);
+    spin_lock_irqsave(&kpm_probe_lock, flags);
+    for (i = 0; i < KPM_MAX_PROBES; i++) {
+        if (kpm_probe_slots[i] == w) { kpm_probe_slots[i] = NULL; break; }
+    }
+    spin_unlock_irqrestore(&kpm_probe_lock, flags);
     kfree(w);
 }
 
